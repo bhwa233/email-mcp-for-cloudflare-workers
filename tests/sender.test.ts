@@ -466,3 +466,30 @@ test("MCP exposes sender settings and validates structured account and draft out
 		"work@icloud.com",
 	);
 });
+
+test("QQ setup suggests only the signed-in address and skips existing mailboxes", async () => {
+	const { env } = await fixture();
+	const page = async (email: string) =>
+		(
+			await app.request(
+				"https://mail.example.com/?setup=qq&email=untrusted@qq.com",
+				{ headers: { "Cf-Access-Authenticated-User-Email": email } },
+				env as any,
+			)
+		).text();
+	const html = await page("123456@qq.com");
+	assert.match(html, /value="123456@qq.com"/);
+	assert.match(html, /value="QQ 邮箱"/);
+	assert.ok(html.includes('document.getElementById("password").focus()'));
+	assert.ok(!html.includes("untrusted@qq.com"));
+	assert.ok(
+		!(await page("user@example.com")).includes('document.getElementById("password").focus()'),
+	);
+	const { env: existing } = await fixture(account({ email: "123456@qq.com" }));
+	const duplicate = await app.request(
+		"https://mail.example.com/?setup=qq",
+		{ headers: { "Cf-Access-Authenticated-User-Email": "123456@qq.com" } },
+		existing as any,
+	);
+	assert.ok(!(await duplicate.text()).includes('document.getElementById("password").focus()'));
+});

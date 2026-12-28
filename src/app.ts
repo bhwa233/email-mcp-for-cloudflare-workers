@@ -31,6 +31,15 @@ app.get("/", async (c) => {
 	try {
 		const accounts = await accountStore(c.env).list();
 		const editId = c.req.query("edit");
+		const email = c.req.header("Cf-Access-Authenticated-User-Email")?.trim() ?? "";
+		const qqSetup =
+			!editId &&
+			c.req.query("setup") === "qq" &&
+			/^\d+@qq\.com$/i.test(email) &&
+			!accounts.some((a) => a.email.toLowerCase() === email.toLowerCase())
+				? email
+				: undefined;
+		c.header("Cache-Control", "private, no-store");
 		const editAccount = editId ? accounts.find((account) => account.id === editId) : undefined;
 		const connectionFlash = cookieValue(c.req.raw, "connection_test");
 		if (connectionFlash)
@@ -47,6 +56,8 @@ app.get("/", async (c) => {
 				undefined,
 				outlookConfigured(c.env),
 				editAccount,
+				undefined,
+				qqSetup,
 			),
 		);
 	} catch (error) {
@@ -504,6 +515,7 @@ function managementPage(
 		pending: string;
 		change: PendingAccountChange;
 	},
+	qqSetup?: string,
 ): string {
 	const testSuccess =
 		status === "added_tested"
@@ -596,6 +608,7 @@ function managementPage(
 		outlookOAuthConfigured,
 		accountTestFailure?.change,
 		accountTestFailure?.pending,
+		qqSetup,
 	);
 	const testFailure = accountTestFailure
 		? `<dialog class="account-dialog test-failure-dialog" id="test-failure-dialog" aria-labelledby="test-failure-heading">
@@ -749,6 +762,7 @@ function accountEditor(
 	outlookOAuthConfigured = false,
 	pendingChange?: PendingAccountChange,
 	pendingToken?: string,
+	qqSetup?: string,
 ): { html: string; script: string } {
 	const editing = Boolean(account || pendingChange);
 	const existingAccount = pendingChange ? pendingChange.mode === "update" : Boolean(account);
@@ -774,12 +788,12 @@ function accountEditor(
 			}
 			<div class="account-detail-fields" id="account-detail-fields"${editing ? "" : " hidden"}>
 			<div class="fields">
-				<label class="full">Display name<input name="name" value="${escapeHtml(formAccount?.name ?? "")}" required maxlength="100" autocomplete="off"></label>
+				<label class="full">Display name<input name="name" value="${escapeHtml(formAccount?.name ?? (qqSetup ? "QQ 邮箱" : ""))}" required maxlength="100" autocomplete="off"></label>
 			</div>
 			<div id="manual-account-fields">
 			<div class="fields">
 				<input type="hidden" id="provider-name" name="provider">
-				<label class="full">Login email address<input name="email" type="email" value="${escapeHtml(formAccount?.email ?? "")}" required maxlength="320" autocomplete="username"></label>
+				<label class="full">Login email address<input name="email" type="email" value="${escapeHtml(formAccount?.email ?? qqSetup ?? "")}" required maxlength="320" autocomplete="username"></label>
 			</div>
 			<fieldset><legend>Sender addresses</legend><div class="fields">
 				<label class="full">Email aliases<input name="aliases" value="${escapeHtml(formAccount?.aliases?.join(", ") ?? "")}" placeholder="alias@icloud.com, alias@outlook.com" autocomplete="off"></label>
@@ -912,6 +926,13 @@ function accountEditor(
 			if (event.target === accountDialog) closeAccountDialog();
 		});
 		${providerScript}
+		${
+			qqSetup
+				? `accountDialog.querySelector('[data-provider="qq"]').click();
+		accountDialog.showModal();
+		document.getElementById("password").focus();`
+				: ""
+		}
 		${autoOpen ? "accountDialog.showModal();" : ""}
 	</script>`;
 	return { html, script };
