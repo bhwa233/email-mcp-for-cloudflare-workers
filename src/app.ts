@@ -676,7 +676,7 @@ function managementPage(
 				.account-detail-fields > .fields:first-child { margin-top: 1.25rem; }
 				#manual-account-fields > .fields:first-child { margin-top: .9rem; }
 				.provider-picker { margin-top: 1.25rem; }
-				.provider-options { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .65rem; }
+				.provider-options { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: .65rem; }
 				.provider-option { display: grid; min-height: 4.25rem; padding: .75rem .5rem; place-items: center; border: 1px solid #bdc4d0; color: #384256; background: #fff; }
 				.provider-option:hover { border-color: #3976d7; color: #245fc2; background: #f7faff; }
 				.provider-option[aria-pressed="true"] { border-color: #245fc2; outline: 3px solid #c9dcff; color: #245fc2; background: #edf3ff; }
@@ -765,6 +765,7 @@ function accountEditor(
 				editing
 					? ""
 					: `<fieldset class="provider-picker"><legend>Provider</legend><div class="provider-options" role="group" aria-label="Email provider">
+				<button class="provider-option" type="button" data-provider="qq" aria-pressed="false">QQ 邮箱</button>
 				<button class="provider-option" type="button" data-provider="gmail" aria-pressed="false">Gmail</button>
 				<button class="provider-option" type="button" data-provider="icloud" aria-pressed="false">iCloud</button>
 				<button class="provider-option" type="button" data-provider="outlook" aria-pressed="false">Outlook</button>
@@ -777,6 +778,7 @@ function accountEditor(
 			</div>
 			<div id="manual-account-fields">
 			<div class="fields">
+				<input type="hidden" id="provider-name" name="provider">
 				<label class="full">Login email address<input name="email" type="email" value="${escapeHtml(formAccount?.email ?? "")}" required maxlength="320" autocomplete="username"></label>
 			</div>
 			<fieldset><legend>Sender addresses</legend><div class="fields">
@@ -823,6 +825,7 @@ function accountEditor(
 		: `
 			const outlookOAuthConfigured = ${outlookOAuthConfigured};
 			const presets = {
+				qq: { imapHost: "imap.qq.com", imapPort: "993", smtpHost: "", smtpPort: "", smtpSecure: true, smtpEnabled: false, auth: "password" },
 				gmail: { imapHost: "imap.gmail.com", imapPort: "993", smtpHost: "smtp.gmail.com", smtpPort: "465", smtpSecure: true, smtpEnabled: true, auth: "password" },
 				icloud: { imapHost: "imap.mail.me.com", imapPort: "993", smtpHost: "smtp.mail.me.com", smtpPort: "587", smtpSecure: false, smtpEnabled: true, auth: "password" },
 				outlook: { imapHost: "outlook.office365.com", imapPort: "993", smtpHost: "smtp.office365.com", smtpPort: "587", smtpSecure: false, smtpEnabled: true, auth: "oauth2" }
@@ -836,6 +839,11 @@ function accountEditor(
 				byId("access-token").required = oauth;
 			}
 			function updateProvider(provider) {
+				const qq = provider === "qq";
+				byId("provider-name").value = provider;
+				if (qq || byId("provider-name").dataset.previous === "qq") byId("password").value = "";
+				byId("provider-name").dataset.previous = provider;
+				byId("password").placeholder = qq ? "QQ 邮箱 IMAP 授权码" : "";
 				const outlook = provider === "outlook";
 				const form = byId("account-form");
 				byId("account-detail-fields").hidden = false;
@@ -866,6 +874,11 @@ function accountEditor(
 					byId("auth-type").value = "password";
 				}
 				manualFields.querySelectorAll("input, select, button").forEach((control) => control.disabled = outlook);
+				byId("imap-host").readOnly = qq;
+				byId("imap-port").readOnly = qq;
+				byId("imap-secure").disabled = qq || outlook;
+				smtpEnabled.disabled = qq || outlook;
+				if (qq) byId("account-help").textContent = "请先在 QQ 邮箱开启 IMAP，填写完整邮箱地址和授权码。请勿输入 QQ 登录密码。仅连接收件服务器，关闭 SMTP。";
 				if (!outlook) updateSmtp();
 				updateAuth();
 			}
@@ -998,6 +1011,13 @@ function isTrustedFormSubmission(request: Request): boolean {
 }
 
 function accountInput(form: FormData, existingAuth?: AccountAuth): Omit<MailAccount, "id"> {
+	if (value(form, "provider") === "qq") {
+		form.set("imapHost", "imap.qq.com");
+		form.set("imapPort", "993");
+		form.set("imapSecure", "on");
+		form.set("authType", "password");
+		form.delete("smtpEnabled");
+	}
 	let auth = existingAuth;
 	if (!auth) {
 		const authType = value(form, "authType");

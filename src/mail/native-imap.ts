@@ -418,6 +418,7 @@ export class NativeImapSession {
 	}
 
 	private async command(value: string): Promise<ImapResponse[]> {
+		if (/[\r\n]/.test(value)) throw new Error("Invalid IMAP command: unexpected line break");
 		const tag = `A${String(++this.tag).padStart(4, "0")}`;
 		await this.writer!.write(new TextEncoder().encode(`${tag} ${value}\r\n`));
 		const responses: ImapResponse[] = [];

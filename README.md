@@ -8,7 +8,7 @@
   <a href="https://github.com/Xzese/email-mcp-for-cloudflare-workers/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="License"></a>
 </p>
 
-A container-free remote MCP server for Gmail, Outlook, iCloud, and custom IMAP/SMTP accounts.
+A container-free remote MCP server for QQ Mail, Gmail, Outlook, iCloud, and custom IMAP/SMTP accounts.
 
 The Worker connects directly to IMAP and SMTP using Cloudflare outbound TCP sockets. Mailbox credentials are AES-256-GCM encrypted before being stored in Workers KV.
 
@@ -52,7 +52,23 @@ For repository-connected Cloudflare builds, do not commit or upload
 the real KV binding while preserving the runtime variables and secrets already configured in the
 Cloudflare dashboard. See [Cloudflare repository builds](#cloudflare-repository-builds).
 
+## QQ 邮箱接入
+
+1. 按下文配置 Cloudflare Access、KV、加密密钥和 Worker。仅使用 QQ 邮箱时无需配置 Microsoft OAuth。
+2. 在 QQ 邮箱开启 IMAP 并生成授权码。打开自己的 Worker 首页，选择 **Add account → QQ 邮箱**。
+3. 填写名称、完整邮箱地址及授权码，点击 **Test and save account**。授权码只在管理页填写，请勿发给 AI。
+4. 在 MCP 客户端连接 `/mcp`，先列出账号，再查询 INBOX 未读邮件。读取一封后核对 QQ 邮箱中的未读状态。
+
+QQ 预设固定使用 `imap.qq.com:993` 和 TLS，关闭 SMTP。授权码由管理页加密存入 KV。
+搜索由 IMAP 服务器执行，中文关键词匹配效果需在实际邮箱验证。
+
 ## Tools
+
+This fork defaults to **read-only MCP for all accounts**. Manage accounts in the web UI.
+Only listing, connection checks, status, search, message, thread and attachment reads are exposed.
+The full upstream catalog and write examples below require `MCP_ALLOW_WRITES=true` for mutations,
+including account changes, drafts, flag updates, moves and deletes. SMTP requires separate setup.
+Reconnect MCP clients after changing the setting.
 
 - `email_add_account`, `email_list_accounts`, `email_update_account_sender`, `email_remove_account`
 - `email_test_connection`
@@ -329,7 +345,7 @@ Enable the following repository settings for this workflow:
 
 Prefer the web management interface at the Worker root to add, edit, or remove accounts. Editing
 can change the display name, email address, IMAP/SMTP hosts, ports, and TLS modes without replacing
-the stored password or OAuth tokens. The `email_add_account` tool remains available for clients
+the stored password or OAuth tokens. With writes enabled, `email_add_account` is available for clients
 that explicitly need programmatic setup.
 To use an iCloud or Outlook alias, choose **Edit**, leave **Login email address** as the address
 used to authenticate, enter the mailbox's authorized addresses in **Email aliases** (comma

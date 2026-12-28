@@ -175,137 +175,12 @@ export class MyMCP extends McpAgent<MailEnv> {
 			for (const name of names) this.server.registerTool(name, config, handler(name));
 		};
 
-		this.server.registerTool(
-			"email_add_account",
-			{
-				description:
-					"Add, configure, or connect a Gmail, Outlook, iCloud, or custom IMAP email account. Stores encrypted credentials and returns the new account ID, login email, aliases, defaultFrom, and send capabilities. aliases must already be authorized at the provider; defaultFrom changes only this MCP server’s sender setting. IMAP is required; SMTP is optional. Do not use to search, read, move, send, or delete messages.",
-				inputSchema: {
-					name: z
-						.string()
-						.describe(
-							"Display name for this configured account, shown in list and search results.",
-						),
-					email: z
-						.string()
-						.email()
-						.describe(
-							"Login email address used for IMAP/SMTP authentication; use aliases and defaultFrom to send from another authorized address.",
-						),
-					...senderInputs,
-					imapHost: z.string().describe("IMAP host used to read folders and messages."),
-					imapPort: z.number().int().default(993).describe("IMAP port; defaults to 993."),
-					imapSecure: z
-						.boolean()
-						.default(true)
-						.describe("Whether IMAP uses TLS; defaults to true."),
-					smtpHost: z
-						.string()
-						.optional()
-						.describe(
-							"Optional SMTP host used to send drafts; omit for a read-only account.",
-						),
-					smtpPort: z
-						.number()
-						.int()
-						.optional()
-						.describe("Optional SMTP port; defaults to 465 when smtpHost is provided."),
-					smtpSecure: z
-						.boolean()
-						.default(true)
-						.describe("Whether SMTP uses TLS; defaults to true."),
-					password: z
-						.string()
-						.optional()
-						.describe("Password or app password for IMAP/SMTP authentication."),
-					accessToken: z
-						.string()
-						.optional()
-						.describe("OAuth2 access token for IMAP/SMTP authentication."),
-					refreshToken: z
-						.string()
-						.optional()
-						.describe("Optional OAuth2 refresh token used to renew accessToken."),
-					oauthClientId: z
-						.string()
-						.optional()
-						.describe(
-							"Optional OAuth2 client ID used when refreshing OAuth2 credentials.",
-						),
-					oauthTenant: z
-						.string()
-						.default("consumers")
-						.describe("OAuth2 tenant identifier; defaults to consumers."),
-					tokenExpiresAt: z
-						.number()
-						.optional()
-						.describe(
-							"Optional epoch timestamp in milliseconds when accessToken expires.",
-						),
-				},
-				outputSchema: {
-					id: z.string(),
-					name: z.string(),
-					email: z.string(),
-					...senderOutput,
-					capabilities: capabilitiesOutput,
-				},
-				annotations: titled("Add Email Account", localWrite),
-			},
-			async (input) =>
-				observeTool("email_add_account", async () => {
-					if (!input.password && !input.accessToken) {
-						throw new Error("Provide either password or accessToken");
-					}
-					if (!input.smtpHost && input.smtpPort)
-						throw new Error("smtpHost is required when smtpPort is provided");
-					const account = await store.add({
-						name: input.name,
-						email: input.email,
-						aliases: input.aliases,
-						defaultFrom: input.defaultFrom,
-						imap: {
-							host: input.imapHost,
-							port: input.imapPort,
-							secure: input.imapSecure,
-						},
-						smtp: input.smtpHost
-							? {
-									host: input.smtpHost,
-									port: input.smtpPort ?? 465,
-									secure: input.smtpSecure,
-								}
-							: undefined,
-						auth: input.password
-							? { type: "password", password: input.password }
-							: {
-									type: "oauth2",
-									accessToken: input.accessToken!,
-									refreshToken: input.refreshToken,
-									clientId: input.oauthClientId,
-									tenant: input.oauthTenant,
-									expiresAt: input.tokenExpiresAt,
-								},
-					});
-					return text({
-						id: account.id,
-						name: account.name,
-						email: account.email,
-						...senderSettings(account),
-						capabilities: {
-							imap: true,
-							smtp: Boolean(account.smtp),
-							canSend: Boolean(account.smtp),
-						},
-					});
-				}),
-		);
-
+		const allowWrites = env.MCP_ALLOW_WRITES === "true";
 		this.server.registerTool(
 			"email_list_accounts",
 			{
 				description:
-					"List, show, or lookup configured email accounts. Returns account IDs, names, login email addresses, aliases, defaultFrom, connection settings, auth type, and whether sending is available without exposing credentials. Use this before tools that require accountId. Use email_update_account_sender to change aliases or the default From address without changing login credentials. Do not use to search or read messages.",
+					"List, show, or lookup configured email accounts. Returns account IDs, names, login email addresses, aliases, defaultFrom, connection settings, auth type, and whether sending is available without exposing credentials. Use this before tools that require accountId. Do not use to search or read messages.",
 				inputSchema: {},
 				outputSchema: {
 					accounts: z.array(
@@ -337,57 +212,12 @@ export class MyMCP extends McpAgent<MailEnv> {
 							capabilities: {
 								imap: true,
 								smtp: Boolean(smtp),
-								canSend: Boolean(smtp),
+								canSend: allowWrites && Boolean(smtp),
 							},
 							authType: auth.type,
 						}),
 					);
 					return text(result, { accounts: result });
-				}),
-		);
-
-		this.server.registerTool(
-			"email_update_account_sender",
-			{
-				description:
-					"Change, update, or reset an account's email address aliases and default From address using accountId from email_list_accounts. Returns accountId, login email, aliases, and effective defaultFrom. Side effect: updates only this MCP server's local encrypted sender configuration; does not change login credentials, create provider aliases, change provider settings, modify existing drafts, or send mail. Addresses must already be authorized at the provider. Use before draft creation to change the default; use email_update_message_draft with from to change an existing draft's sender.",
-				inputSchema: { ...accountSelector, ...senderInputs },
-				outputSchema: { accountId: z.string(), email: z.string(), ...senderOutput },
-				annotations: titled(
-					"Update Account Sender",
-					annotations(false, false, true, false),
-				),
-			},
-			async ({ accountId, aliases, defaultFrom }) =>
-				observeTool("email_update_account_sender", async () => {
-					if (aliases === undefined && defaultFrom === undefined)
-						throw new Error("Provide aliases or defaultFrom to update sender settings");
-					return text(
-						await store.updateSender(accountId, {
-							...(aliases !== undefined ? { aliases } : {}),
-							...(defaultFrom !== undefined ? { defaultFrom } : {}),
-						}),
-					);
-				}),
-		);
-
-		this.server.registerTool(
-			"email_remove_account",
-			{
-				description:
-					"Remove or delete a configured account from this MCP server and discard its encrypted credentials. Side effect: removes only the local account configuration; it does not delete mailbox messages from the provider.",
-				inputSchema: {
-					accountId: z
-						.string()
-						.describe("Configured account ID returned by email_list_accounts."),
-				},
-				outputSchema: { removed: z.string() },
-				annotations: titled("Remove Email Account", localDelete),
-			},
-			async ({ accountId }) =>
-				observeTool("email_remove_account", async () => {
-					await store.remove(accountId);
-					return text({ removed: accountId });
 				}),
 		);
 
@@ -964,6 +794,180 @@ export class MyMCP extends McpAgent<MailEnv> {
 					observeTool(toolName, async () =>
 						text(await mail.getThread(accountId, folder, uid, limit)),
 					),
+		);
+
+		// Keep mailbox mutations and credential management out of read-only MCP sessions.
+		if (!allowWrites) return;
+
+		this.server.registerTool(
+			"email_add_account",
+			{
+				description:
+					"Add, configure, or connect a QQ Mail, Gmail, Outlook, iCloud, or custom IMAP email account. Stores encrypted credentials and returns the new account ID, login email, aliases, defaultFrom, and send capabilities. aliases must already be authorized at the provider; defaultFrom changes only this MCP server’s sender setting. IMAP is required; SMTP is optional. Do not use to search, read, move, send, or delete messages.",
+				inputSchema: {
+					name: z
+						.string()
+						.describe(
+							"Display name for this configured account, shown in list and search results.",
+						),
+					email: z
+						.string()
+						.email()
+						.describe(
+							"Login email address used for IMAP/SMTP authentication; use aliases and defaultFrom to send from another authorized address.",
+						),
+					...senderInputs,
+					imapHost: z.string().describe("IMAP host used to read folders and messages."),
+					imapPort: z.number().int().default(993).describe("IMAP port; defaults to 993."),
+					imapSecure: z
+						.boolean()
+						.default(true)
+						.describe("Whether IMAP uses TLS; defaults to true."),
+					smtpHost: z
+						.string()
+						.optional()
+						.describe(
+							"Optional SMTP host used to send drafts; omit for a read-only account.",
+						),
+					smtpPort: z
+						.number()
+						.int()
+						.optional()
+						.describe("Optional SMTP port; defaults to 465 when smtpHost is provided."),
+					smtpSecure: z
+						.boolean()
+						.default(true)
+						.describe("Whether SMTP uses TLS; defaults to true."),
+					password: z
+						.string()
+						.optional()
+						.describe("Password or app password for IMAP/SMTP authentication."),
+					accessToken: z
+						.string()
+						.optional()
+						.describe("OAuth2 access token for IMAP/SMTP authentication."),
+					refreshToken: z
+						.string()
+						.optional()
+						.describe("Optional OAuth2 refresh token used to renew accessToken."),
+					oauthClientId: z
+						.string()
+						.optional()
+						.describe(
+							"Optional OAuth2 client ID used when refreshing OAuth2 credentials.",
+						),
+					oauthTenant: z
+						.string()
+						.default("consumers")
+						.describe("OAuth2 tenant identifier; defaults to consumers."),
+					tokenExpiresAt: z
+						.number()
+						.optional()
+						.describe(
+							"Optional epoch timestamp in milliseconds when accessToken expires.",
+						),
+				},
+				outputSchema: {
+					id: z.string(),
+					name: z.string(),
+					email: z.string(),
+					...senderOutput,
+					capabilities: capabilitiesOutput,
+				},
+				annotations: titled("Add Email Account", localWrite),
+			},
+			async (input) =>
+				observeTool("email_add_account", async () => {
+					if (!input.password && !input.accessToken) {
+						throw new Error("Provide either password or accessToken");
+					}
+					if (!input.smtpHost && input.smtpPort)
+						throw new Error("smtpHost is required when smtpPort is provided");
+					const account = await store.add({
+						name: input.name,
+						email: input.email,
+						aliases: input.aliases,
+						defaultFrom: input.defaultFrom,
+						imap: {
+							host: input.imapHost,
+							port: input.imapPort,
+							secure: input.imapSecure,
+						},
+						smtp: input.smtpHost
+							? {
+									host: input.smtpHost,
+									port: input.smtpPort ?? 465,
+									secure: input.smtpSecure,
+								}
+							: undefined,
+						auth: input.password
+							? { type: "password", password: input.password }
+							: {
+									type: "oauth2",
+									accessToken: input.accessToken!,
+									refreshToken: input.refreshToken,
+									clientId: input.oauthClientId,
+									tenant: input.oauthTenant,
+									expiresAt: input.tokenExpiresAt,
+								},
+					});
+					return text({
+						id: account.id,
+						name: account.name,
+						email: account.email,
+						...senderSettings(account),
+						capabilities: {
+							imap: true,
+							smtp: Boolean(account.smtp),
+							canSend: Boolean(account.smtp),
+						},
+					});
+				}),
+		);
+
+		this.server.registerTool(
+			"email_update_account_sender",
+			{
+				description:
+					"Change, update, or reset an account's email address aliases and default From address using accountId from email_list_accounts. Returns accountId, login email, aliases, and effective defaultFrom. Side effect: updates only this MCP server's local encrypted sender configuration; does not change login credentials, create provider aliases, change provider settings, modify existing drafts, or send mail. Addresses must already be authorized at the provider. Use before draft creation to change the default; use email_update_message_draft with from to change an existing draft's sender.",
+				inputSchema: { ...accountSelector, ...senderInputs },
+				outputSchema: { accountId: z.string(), email: z.string(), ...senderOutput },
+				annotations: titled(
+					"Update Account Sender",
+					annotations(false, false, true, false),
+				),
+			},
+			async ({ accountId, aliases, defaultFrom }) =>
+				observeTool("email_update_account_sender", async () => {
+					if (aliases === undefined && defaultFrom === undefined)
+						throw new Error("Provide aliases or defaultFrom to update sender settings");
+					return text(
+						await store.updateSender(accountId, {
+							...(aliases !== undefined ? { aliases } : {}),
+							...(defaultFrom !== undefined ? { defaultFrom } : {}),
+						}),
+					);
+				}),
+		);
+
+		this.server.registerTool(
+			"email_remove_account",
+			{
+				description:
+					"Remove or delete a configured account from this MCP server and discard its encrypted credentials. Side effect: removes only the local account configuration; it does not delete mailbox messages from the provider.",
+				inputSchema: {
+					accountId: z
+						.string()
+						.describe("Configured account ID returned by email_list_accounts."),
+				},
+				outputSchema: { removed: z.string() },
+				annotations: titled("Remove Email Account", localDelete),
+			},
+			async ({ accountId }) =>
+				observeTool("email_remove_account", async () => {
+					await store.remove(accountId);
+					return text({ removed: accountId });
+				}),
 		);
 
 		registerTools(
