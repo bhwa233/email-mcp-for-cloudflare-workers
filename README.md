@@ -286,8 +286,9 @@ Cloudflare only receives files committed to the connected Git repository, so it 
 ignored local `wrangler.production.toml`. Configure the existing Worker as follows:
 
 1. Keep these runtime values under **Settings → Variables and Secrets**:
-    - Plaintext: `OUTLOOK_CLIENT_ID`, `OUTLOOK_TENANT`, `POLICY_AUD`, and `TEAM_DOMAIN`.
-    - Secret: `CREDENTIAL_ENCRYPTION_KEY` and `OUTLOOK_CLIENT_SECRET`.
+    - Plaintext: `POLICY_AUD` and `TEAM_DOMAIN`.
+    - Secret: `CREDENTIAL_ENCRYPTION_KEY`.
+    - Only for Microsoft sign-in: `OUTLOOK_CLIENT_ID`, `OUTLOOK_TENANT` and secret `OUTLOOK_CLIENT_SECRET`.
 2. Under **Settings → Build → Variables and Secrets**, add a build environment variable named
    `EMAIL_KV_NAMESPACE_ID`, set it to the existing `EMAIL_KV` namespace ID, and enable
    **Encrypt**. Runtime variables from step 1 are not available to repository build commands.
