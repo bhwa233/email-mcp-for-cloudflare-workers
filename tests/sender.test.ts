@@ -362,8 +362,34 @@ test("web sender changes save without connecting and keep the OAuth identity", a
 	assert.equal((await store.get()).defaultFrom, "work@icloud.com");
 });
 
-test("MCP exposes sender settings and validates structured account and draft outputs", async (t) => {
+test("QQ preset pins IMAP TLS and drops SMTP settings before testing and saving", async (t) => {
 	const { store, env } = await fixture();
+	t.mock.method(MailService.prototype, "testAccount", async () => ({ smtpConfigured: false }));
+	const response = await app.request(
+		"https://mail.example.com/accounts",
+		{
+			method: "POST",
+			headers: { origin: "https://mail.example.com" },
+			body: new URLSearchParams({
+				provider: "qq",
+				name: "QQ",
+				email: "test@qq.com",
+				password: "fake-code",
+				imapHost: "other.example.com",
+				imapPort: "143",
+				smtpEnabled: "on",
+			}),
+		},
+		env as any,
+	);
+	assert.equal(response.status, 303);
+	const qq = (await store.list()).find((item) => item.email === "test@qq.com");
+	assert.deepEqual(qq?.imap, { host: "imap.qq.com", port: 993, secure: true });
+	assert.equal(qq?.smtp, undefined);
+	assert.deepEqual(qq?.auth, { type: "password", password: "fake-code" });
+});
+
+async function connectMcp(t: any, env: object) {
 	const agent = new MyMCP();
 	(agent as any).env = env;
 	await agent.init();
@@ -377,6 +403,27 @@ test("MCP exposes sender settings and validates structured account and draft out
 	});
 	t.mock.method(console, "log", () => {});
 	t.mock.method(console, "error", () => {});
+	return client;
+}
+
+test("MCP defaults to read-only even with an SMTP account", async (t) => {
+	const { env } = await fixture();
+	const client = await connectMcp(t, env);
+	const { tools } = await client.listTools();
+	assert.ok(tools.some((tool) => tool.name === "email_get_message"));
+	assert.ok(tools.every((tool) => tool.annotations?.readOnlyHint === true));
+	const listed = await client.callTool({ name: "email_list_accounts", arguments: {} });
+	assert.equal((listed.structuredContent!.accounts as any[])[0].capabilities.canSend, false);
+	const denied = await client.callTool({
+		name: "email_remove_account",
+		arguments: { accountId: "account-1" },
+	});
+	assert.equal(denied.isError, true);
+});
+
+test("MCP exposes sender settings and validates structured account and draft outputs", async (t) => {
+	const { store, env } = await fixture();
+	const client = await connectMcp(t, { ...env, MCP_ALLOW_WRITES: "true" });
 	const tools = (await client.listTools()).tools;
 	const updateTool = tools.find((tool) => tool.name === "email_update_account_sender")!;
 	assert.ok(updateTool.outputSchema);
