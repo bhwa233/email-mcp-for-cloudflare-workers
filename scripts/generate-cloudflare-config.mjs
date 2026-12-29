@@ -16,6 +16,14 @@ export function buildCloudflareConfig(environment = process.env) {
 		compatibility_date: "2026-06-14",
 		compatibility_flags: ["nodejs_compat"],
 		keep_vars: true,
+		...(environment.DOT_MCP_AUD && environment.DOT_MCP_CLIENT_ID
+			? {
+					vars: {
+						DOT_MCP_AUD: environment.DOT_MCP_AUD,
+						DOT_MCP_CLIENT_ID: environment.DOT_MCP_CLIENT_ID,
+					},
+				}
+			: {}),
 		secrets: {
 			required: ["CREDENTIAL_ENCRYPTION_KEY"],
 		},

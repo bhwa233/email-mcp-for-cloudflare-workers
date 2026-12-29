@@ -485,3 +485,7 @@ the Worker. The Worker independently validates the Access JWT using the team JWK
 application audience. Mailbox passwords and OAuth tokens are AES-256-GCM encrypted in Workers KV
 and are never returned by account tools. Changing `CREDENTIAL_ENCRYPTION_KEY` makes existing
 stored accounts unreadable.
+
+### Optional service authentication
+
+For the QQ Mail deployment, set DOT_MCP_AUD and DOT_MCP_CLIENT_ID in Workers Builds to the path-specific Access application audience and service client ID. Keep MCP_ALLOW_WRITES explicitly false in the Worker. Only https://email-mcp.bhwa233.com/mcp accepts the service identity. Preserve the owner policy and restrict Service Auth to that single token. Store the client secret only on the calling machine.

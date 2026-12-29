@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { accessRejection, isLocalDevelopment, type AccessEnv } from "../src/access.ts";
+import {
+	accessRejection,
+	checkIdentity,
+	isLocalDevelopment,
+	type AccessEnv,
+} from "../src/access.ts";
 
 function env(values: Partial<AccessEnv> = {}): AccessEnv {
 	return {
@@ -66,4 +71,40 @@ test("invalid Access assertions are rejected and valid assertions continue", asy
 		async () => {},
 	);
 	assert.equal(accepted, undefined);
+});
+
+test("service identity requires exact endpoint, audience, client and read-only mode", () => {
+	const url = "https://email-mcp.bhwa233.com/mcp";
+	const settings = {
+		DOT_MCP_CLIENT_ID: "test.access",
+		DOT_MCP_AUD: "dot",
+		MCP_ALLOW_WRITES: "false",
+	};
+	const claims = { sub: "", common_name: "test.access", aud: ["dot"] };
+	const request = new Request(url);
+	checkIdentity(request, settings, claims);
+	checkIdentity(new Request(url + "/admin"), settings, {
+		sub: "owner",
+		email: "owner@example.org",
+	});
+	for (const target of [
+		url + "/",
+		url + "/admin",
+		url.replace("/mcp", "/"),
+		url.replace("email-mcp.", "other."),
+	])
+		assert.throws(() => checkIdentity(new Request(target), settings, claims));
+	for (const change of [
+		{ aud: ["other"] },
+		{ common_name: "other" },
+		{ sub: "user" },
+		{ email: "user@example.org" },
+	])
+		assert.throws(() => checkIdentity(request, settings, { ...claims, ...change }));
+	for (const change of [
+		{ MCP_ALLOW_WRITES: "true" },
+		{ MCP_ALLOW_WRITES: undefined },
+		{ DOT_MCP_CLIENT_ID: "" },
+	])
+		assert.throws(() => checkIdentity(request, { ...settings, ...change }, claims));
 });

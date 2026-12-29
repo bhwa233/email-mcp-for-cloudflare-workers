@@ -3,7 +3,7 @@ import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { McpAgent } from "agents/mcp";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { z } from "zod";
-import { accessRejection } from "./access";
+import { accessRejection, checkIdentity, isMailEndpoint } from "./access";
 import app from "./app";
 import { AccountStore } from "./mail/account-store";
 import { MailService } from "./mail/mail-service";
@@ -1418,15 +1418,10 @@ function text(value: unknown, structuredContent?: Record<string, unknown>) {
 	};
 }
 
-interface AccessIdentity {
-	email: string;
-	sub: string;
-}
-
 let cachedTeamDomain: string | undefined;
 let cachedJwks: ReturnType<typeof createRemoteJWKSet> | undefined;
 
-async function verifyAccessJwt(token: string, env: MailEnv): Promise<AccessIdentity> {
+async function verifyAccessJwt(token: string, env: MailEnv, request: Request): Promise<void> {
 	const teamDomain = env.TEAM_DOMAIN.replace(/\/$/, "");
 	if (!teamDomain.startsWith("https://") || !env.POLICY_AUD)
 		throw new Error("Cloudflare Access is not configured");
@@ -1436,11 +1431,12 @@ async function verifyAccessJwt(token: string, env: MailEnv): Promise<AccessIdent
 	}
 	const { payload } = await jwtVerify(token, cachedJwks, {
 		issuer: teamDomain,
-		audience: env.POLICY_AUD,
+		audience:
+			isMailEndpoint(request) && env.DOT_MCP_AUD
+				? [env.POLICY_AUD, env.DOT_MCP_AUD]
+				: env.POLICY_AUD,
 	});
-	if (typeof payload.email !== "string" || typeof payload.sub !== "string")
-		throw new Error("Cloudflare Access token is missing identity claims");
-	return { email: payload.email, sub: payload.sub };
+	checkIdentity(request, env, payload);
 }
 
 const mcpHandler = MyMCP.serve("/mcp");
@@ -1448,7 +1444,7 @@ const mcpHandler = MyMCP.serve("/mcp");
 export default {
 	async fetch(request: Request, env: MailEnv, ctx: ExecutionContext): Promise<Response> {
 		const rejection = await accessRejection(request, env, (token) =>
-			verifyAccessJwt(token, env),
+			verifyAccessJwt(token, env, request),
 		);
 		if (rejection) return rejection;
 

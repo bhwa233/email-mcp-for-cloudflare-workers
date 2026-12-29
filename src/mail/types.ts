@@ -1,5 +1,7 @@
 export interface MailEnv extends Cloudflare.Env {
 	MCP_ALLOW_WRITES?: string;
+	DOT_MCP_AUD?: string;
+	DOT_MCP_CLIENT_ID?: string;
 }
 
 export interface ServerConfig {
