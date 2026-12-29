@@ -19,6 +19,7 @@ The Worker connects directly to IMAP and SMTP using Cloudflare outbound TCP sock
 - [Local setup](#local-setup)
 - [Cloudflare Access](#cloudflare-access)
 - [Microsoft Entra app registration for Outlook](#microsoft-entra-app-registration-for-outlook)
+- [File transfers](#file-transfers)
 - [Production secret and deployment](#production-secret-and-deployment)
 - [Connect ChatGPT](#connect-chatgpt)
 - [Cloudflare repository builds](#cloudflare-repository-builds)
@@ -29,8 +30,7 @@ The Worker connects directly to IMAP and SMTP using Cloudflare outbound TCP sock
 ## Public source, private deployments
 
 This repository publishes the server source under the MIT License. It does not provide a shared,
-publicly accessible email service. Every operator deploys their own Worker, KV namespace,
-Cloudflare Access application, Microsoft Entra application, and secrets.
+publicly accessible email service. Every operator deploys a Worker, KV namespace, Cloudflare Access application, and secrets. Private R2, Browser Run, and Microsoft Entra are optional.
 
 All configured mailboxes share one encrypted account store within a deployment. The server is
 therefore intended for one owner or a small group of mutually trusted users. Do not grant
@@ -49,8 +49,9 @@ mailbox credentials, or OAuth client secrets.
 
 For repository-connected Cloudflare builds, do not commit or upload
 `wrangler.production.toml`. The build generates an ignored `wrangler.generated.json` containing
-the real KV binding while preserving the runtime variables and secrets already configured in the
-Cloudflare dashboard. See [Cloudflare repository builds](#cloudflare-repository-builds).
+the real KV and explicitly enabled R2 (`EMAIL_EXPORTS`) / Browser Run (`BROWSER`) bindings while preserving the
+runtime variables and secrets already configured in the Cloudflare dashboard. See
+[Cloudflare repository builds](#cloudflare-repository-builds).
 
 ## QQ 邮箱接入
 
@@ -65,7 +66,7 @@ QQ 预设固定使用 `imap.qq.com:993` 和 TLS，关闭 SMTP。授权码由管�
 ## Tools
 
 This fork defaults to **read-only MCP for all accounts**. Manage accounts in the web UI.
-Only listing, connection checks, status, search, message, thread and attachment reads are exposed.
+Only listing, connection checks, status, search, message, thread and attachment reads are exposed. Read-only attachment retrieval returns inline base64 with no R2 copy or download URL. PDF and R2 transfers are unavailable in read-only sessions; only a separately authorized write-capable deployment with configured resources exposes them.
 The full upstream catalog and write examples below require `MCP_ALLOW_WRITES=true` for mutations,
 including account changes, drafts, flag updates, moves and deletes. SMTP requires separate setup.
 Reconnect MCP clients after changing the setting.
@@ -73,7 +74,7 @@ Reconnect MCP clients after changing the setting.
 - `email_add_account`, `email_list_accounts`, `email_update_account_sender`, `email_remove_account`
 - `email_test_connection`
 - `email_list_folders`, `email_get_mailbox_status`, `email_get_all_account_mailbox_statuses`
-- `email_search_messages`, `email_search_all_accounts`, `email_list_all_inbox_messages`, `email_get_message`, `email_get_message_thread`, `email_get_message_attachment`
+- `email_search_messages`, `email_search_all_accounts`, `email_list_all_inbox_messages`, `email_get_message`, `email_get_message_thread`, `email_get_message_attachment`, `email_export_message_pdf`
 - `email_update_message_flags`, `email_move_messages`, `email_archive_messages`, `email_move_messages_to_trash`, `email_delete_messages_permanently`
 - `email_create_message_draft`, `email_create_forward_draft`, `email_update_message_draft`, `email_send_draft`
 
@@ -125,7 +126,8 @@ press F5). Wrangler loads the same `.dev.vars` file automatically in the integra
 
 Production authentication is handled by a Cloudflare Access self-hosted application with
 Managed OAuth. The Worker also verifies every `Cf-Access-Jwt-Assertion` signature, issuer, and
-audience before routing a request.
+audience before routing a request. File transfers go directly to private R2 using presigned
+URLs. Keep the entire Worker behind Access.
 
 1. Deploy the Worker once to obtain its `*.workers.dev` hostname. Until Access is configured,
    the placeholder issuer and audience make the Worker fail closed.
@@ -230,6 +232,47 @@ application](https://learn.microsoft.com/en-us/entra/identity-platform/quickstar
 [client credentials](https://learn.microsoft.com/en-us/entra/identity-platform/how-to-add-credentials),
 and [OAuth for IMAP and
 SMTP](https://learn.microsoft.com/en-us/exchange/client-developer/legacy-protocols/how-to-authenticate-an-imap-pop-smtp-application-by-using-oauth).
+
+## File transfers
+
+Only for a separate write-enabled deployment, create a private R2 Standard bucket once and configure automatic cleanup for both prefixes. Keep MCP_ALLOW_WRITES explicitly false for the existing QQ service; service JWTs cannot use a write-enabled deployment.
+Keep public access disabled. Manual deployments need the `EMAIL_EXPORTS` binding from
+`wrangler.toml`. Repository builds include it only when EMAIL_ENABLE_R2_TRANSFERS=true is explicitly configured as a build variable. Browser Run separately requires EMAIL_ENABLE_PDF_EXPORT=true or the manual BROWSER binding. Both are optional and disabled by default for repository builds.
+
+```bash
+npx wrangler r2 bucket create email-mcp-exports
+npx wrangler r2 bucket lifecycle add email-mcp-exports "Expire generated PDFs after one day" pdf/ --expire-days 1
+npx wrangler r2 bucket lifecycle add email-mcp-exports "Expire attachments after one day" attachments/ --expire-days 1
+npx wrangler r2 bucket lifecycle list email-mcp-exports
+```
+
+Set the Worker secret `R2_ACCOUNT_ID` to the 32-character Cloudflare account ID. Create
+[R2 S3 credentials](https://developers.cloudflare.com/r2/api/tokens/) with **Object Read only**
+limited to `email-mcp-exports`. Store the access key ID and secret access key as Worker secrets
+`R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`. The Worker uploads through its native binding.
+Use the default jurisdiction and keep the bucket name in sync with the signer in `src/transfers.ts`.
+
+`email_export_message_pdf` and `email_get_message_attachment` default to `delivery: "base64"`. Explicit transfer is optional and only exposed in an authorized write-enabled deployment.
+Explicit transfer temporarily stores a copy of each successful file under a random object key. Each
+`transfer.url` authorizes GET for one file for five minutes, including retries. Anyone
+with the URL can download it. Keep the entire result out of logs and chat. Files become
+eligible for lifecycle deletion after one day, independently of URL expiry. No Access
+exceptions, Worker download routes, D1 tables or KV transfer records are needed.
+
+Use the attachment result or each successful entry in `documents` as `file`.
+
+```js
+const { url, expiresAt, size } = file.transfer;
+if (Date.now() >= expiresAt) throw new Error("Request a new transfer");
+const response = await fetch(url, { credentials: "omit", redirect: "error" });
+if (!response.ok) throw new Error("Download failed");
+const bytes = await response.arrayBuffer();
+if (bytes.byteLength !== size) throw new Error("Incomplete download");
+```
+
+Clients that expect `contentBase64` may omit delivery or pass `delivery: "base64"` to skip transfer creation
+and R2 storage. Use this mode during local development with simulated R2. Presigned URLs
+point to the real S3 endpoint and cannot retrieve locally simulated objects.
 
 ## Production secret and deployment
 
@@ -416,7 +459,20 @@ full message content is required.
 and `UIDVALIDITY` values for one folder.
 
 `email_get_message` includes a zero-based `attachmentIndex` for every attachment. Pass the folder, IMAP UID,
-and index to `email_get_message_attachment` to retrieve its raw bytes as `contentBase64`.
+and index to `email_get_message_attachment` for inline base64 or an explicitly authorized [file transfer](#file-transfers).
+
+`email_export_message_pdf` renders one email message or a batch of up to 20 messages to PDF
+documents via Cloudflare Browser Run (`BROWSER` binding) only in authorized write-enabled deployments. PDF rendering submits message HTML to Browser Run and may consume paid usage. Supply `uid` (one IMAP UID or up to 20
+UIDs in one account/folder) or `messages` (up to 20 `{ accountId?, folder?, uid }` targets across
+folders or accounts). Single-message exports use Browser Run Quick Actions; multi-message batches
+render all PDFs inside a single Browser Run session (and close the session immediately) so batches
+avoid the Workers Free per-request rate limit without burning idle browser time. Returns `status`,
+`count`, `succeeded`, `failed`, and `documents` with per-message `filename`, `contentType`, `size`,
+`transfer` or `contentBase64`, `trackersRemoved`, `remoteImagesLoaded`, and `error` on failure. Known email
+tracking pixels, hidden 1x1 trackers, scripts, web fonts, and private-network URLs are always
+stripped and blocked at the browser network layer. `loadRemoteImages` only accepts false. All external HTTP/HTTPS resources are blocked in this fork to avoid tracking and SSRF. Inline CID images remain available. Plain-text
+emails and messages without remaining external resources automatically skip network wait to
+minimize Browser Run usage.
 
 IMAP configuration is required for every account. SMTP is optional; accounts without it can read,
 search, draft, and manage mail but cannot use `email_send_draft`. `email_list_accounts` reports
@@ -480,8 +536,7 @@ consent policy. SMTP AUTH must also be enabled for the Exchange Online mailbox i
 
 ## Security
 
-Cloudflare Access authenticates users and enforces the application policy before traffic reaches
-the Worker. The Worker independently validates the Access JWT using the team JWKS, issuer, and
+Cloudflare Access protects MCP, dashboard and OAuth traffic before it reaches the Worker. The Worker independently validates the Access JWT using the team JWKS, issuer, and
 application audience. Mailbox passwords and OAuth tokens are AES-256-GCM encrypted in Workers KV
 and are never returned by account tools. Changing `CREDENTIAL_ENCRYPTION_KEY` makes existing
 stored accounts unreadable.
@@ -489,3 +544,12 @@ stored accounts unreadable.
 ### Optional service authentication
 
 For the QQ Mail deployment, set DOT_MCP_AUD and DOT_MCP_CLIENT_ID in Workers Builds to the path-specific Access application audience and service client ID. Keep MCP_ALLOW_WRITES explicitly false in the Worker. Only https://email-mcp.bhwa233.com/mcp accepts the service identity. Preserve the owner policy and restrict Service Auth to that single token. Store the client secret only on the calling machine.
+
+File transfers (`email_export_message_pdf` and `email_get_message_attachment` in explicitly authorized
+`delivery: "transfer"` mode) upload each file under a random UUID key in the private
+`email-mcp-exports` R2 bucket and return a five-minute, `GET`-only presigned URL signed with
+bucket-scoped read-only R2 credentials (`Cache-Control: private, no-store`; attachments served as
+`application/octet-stream` with `Content-Disposition: attachment`). PDF exports disable
+JavaScript, strip known email tracking pixels, scripts, and web fonts, and block private/metadata
+SSRF network targets before rendering. Keep presigned URLs out of logs and shared chats, as anyone
+holding a URL can download that file until it expires.

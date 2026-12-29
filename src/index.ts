@@ -4,6 +4,19 @@ import { McpAgent } from "agents/mcp";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { z } from "zod";
 import { accessRejection, checkIdentity, isMailEndpoint } from "./access";
+import {
+	delivery,
+	transferSchema,
+	deliverAttachment,
+	deliverPdfs,
+	requireSigningConfig,
+} from "./transfers";
+import {
+	mcpExportPolicy,
+	authorizeAttachmentDelivery,
+	authorizePdfExport,
+	rejectReadOnlyMcpRequest,
+} from "./export-policy";
 import app from "./app";
 import { AccountStore } from "./mail/account-store";
 import { MailService } from "./mail/mail-service";
@@ -163,10 +176,14 @@ export class MyMCP extends McpAgent<MailEnv> {
 	async init() {
 		const env = (this as unknown as { env: MailEnv }).env;
 		const store = new AccountStore(env.EMAIL_KV, env.CREDENTIAL_ENCRYPTION_KEY);
-		const mail = new MailService(store, {
-			clientId: env.OUTLOOK_CLIENT_ID,
-			clientSecret: env.OUTLOOK_CLIENT_SECRET,
-		});
+		const mail = new MailService(
+			store,
+			{
+				clientId: env.OUTLOOK_CLIENT_ID,
+				clientSecret: env.OUTLOOK_CLIENT_SECRET,
+			},
+			env.BROWSER,
+		);
 		const registerTools = (
 			names: string[],
 			config: any,
@@ -176,6 +193,10 @@ export class MyMCP extends McpAgent<MailEnv> {
 		};
 
 		const allowWrites = env.MCP_ALLOW_WRITES === "true";
+		const exports = mcpExportPolicy(env);
+		const attachmentDelivery = exports.transfer
+			? delivery
+			: z.literal("base64").default("base64");
 		this.server.registerTool(
 			"email_list_accounts",
 			{
@@ -653,10 +674,12 @@ export class MyMCP extends McpAgent<MailEnv> {
 		registerTools(
 			["email_get_message_attachment"],
 			{
-				description:
-					"Get, retrieve, open, or download one attachment from a message as base64. Requires accountId when needed, exact folder path, IMAP UID, and attachmentIndex returned by email_get_message. Returns attachment metadata and contentBase64 containing raw attachment bytes. Do not use to get message text, HTML, or to search for messages.",
+				description: exports.transfer
+					? "Retrieve one attachment, using accountId, folder, UID and attachmentIndex from email_get_message. Default base64. Explicit transfer creates private R2 copy and a five-minute bearer GET URL; keep it private."
+					: "Retrieve one attachment using accountId, folder, UID and attachmentIndex from email_get_message. Inline base64 only; no R2 copy or download URL.",
 				inputSchema: {
 					...accountSelector,
+					delivery: attachmentDelivery,
 					folder: z
 						.string()
 						.default("INBOX")
@@ -685,16 +708,173 @@ export class MyMCP extends McpAgent<MailEnv> {
 					contentType: z.string(),
 					size: z.number().int(),
 					contentId: z.string().optional(),
-					contentBase64: z.string(),
+					contentBase64: exports.transfer ? z.string().optional() : z.string(),
+					...(exports.transfer ? { transfer: transferSchema.optional() } : {}),
 				},
-				annotations: titled("Get Email Attachment", remoteRead),
+				annotations: titled(
+					"Get Email Attachment",
+					exports.transfer ? remoteCreate : remoteRead,
+				),
 			},
 			(toolName) =>
-				async ({ accountId, folder, uid, attachmentIndex }: any) =>
-					observeTool(toolName, async () =>
-						text(await mail.getAttachment(accountId, folder, uid, attachmentIndex)),
-					),
+				async ({ accountId, folder, uid, attachmentIndex, delivery = "base64" }: any) =>
+					observeTool(toolName, async () => {
+						authorizeAttachmentDelivery(env, delivery);
+						if (delivery === "transfer") requireSigningConfig(env);
+						const file = await mail.getAttachment(
+							accountId,
+							folder,
+							uid,
+							attachmentIndex,
+						);
+						return text(await deliverAttachment(env, file, delivery));
+					}),
 		);
+
+		if (exports.pdf)
+			registerTools(
+				["email_export_message_pdf"],
+				{
+					description:
+						"Export, render, print, or convert one email message or a batch of up to 20 messages to PDF documents using Cloudflare Browser Run. Supply either uid (one IMAP UID or up to 20 IMAP UIDs in one account and folder) OR messages (up to 20 { accountId?, folder?, uid } items across folders or accounts) using IDs returned by email_search_messages, email_search_all_accounts, or email_get_message_thread. Prefer batching multiple emails in one call: batches render all PDFs in a single Browser Run session to avoid per-request rate limits. Renders HTML emails with inlined cid: images (or a formatted plain-text fallback) and an optional print header block, always discarding known email tracking pixels, hidden 1x1 trackers, scripts, and private-network URLs. Returns status, count, succeeded, failed, and documents with per-message filename, contentType, size, transfer or contentBase64, trackersRemoved, remoteImagesLoaded, and error on failure. Leaves mail unchanged. Defaults to inline base64; explicit transfer can create temporary private R2 copies and five-minute bearer GET URLs only with configured credentials. External HTTP/HTTPS resources are disabled to avoid tracking and SSRF. Do not use for searching messages, reading raw text/HTML, or downloading existing file attachments—use email_get_message or email_get_message_attachment instead.",
+					inputSchema: {
+						...accountSelector,
+						delivery: attachmentDelivery,
+						folder: z
+							.string()
+							.default("INBOX")
+							.describe(
+								"Exact IMAP folder path returned by email_list_folders; defaults to INBOX. Applies to uid and as the default folder for messages entries that omit folder.",
+							),
+						uid: z
+							.union([
+								z.number().int().positive(),
+								z.array(z.number().int().positive()).min(1).max(20),
+							])
+							.optional()
+							.describe(
+								"One IMAP UID or up to 20 IMAP UIDs in folder (returned by search/get/thread results; not Message-ID headers). Provide either uid or messages, not both.",
+							),
+						messages: z
+							.array(
+								z.object({
+									accountId: z
+										.string()
+										.optional()
+										.describe(
+											"Optional configured account ID from email_list_accounts; defaults to top-level accountId or the sole configured account.",
+										),
+									folder: z
+										.string()
+										.optional()
+										.describe(
+											"Optional exact IMAP folder path from email_list_folders; defaults to top-level folder (INBOX).",
+										),
+									uid: z
+										.number()
+										.int()
+										.positive()
+										.describe(
+											"IMAP UID returned by search/get/thread results; not the email Message-ID header.",
+										),
+								}),
+							)
+							.min(1)
+							.max(20)
+							.optional()
+							.describe(
+								"Up to 20 messages across folders or accounts to export in one Browser Run session. Provide either messages or uid, not both.",
+							),
+						loadRemoteImages: z
+							.literal(false)
+							.default(false)
+							.describe("External email resources disabled; inline images remain."),
+						includeHeaders: z
+							.boolean()
+							.default(true)
+							.describe(
+								"Whether to include a print header block (Subject, From, To, Cc, Date, and attachment list) above each message body. Defaults to true.",
+							),
+						format: z
+							.enum(["a4", "letter", "legal"])
+							.default("a4")
+							.describe(
+								"PDF page size format: a4, letter, or legal. Defaults to a4.",
+							),
+						landscape: z
+							.boolean()
+							.default(false)
+							.describe(
+								"Whether to render PDFs in landscape orientation. Defaults to false (portrait).",
+							),
+					},
+					outputSchema: {
+						status: z.literal("ok"),
+						count: z.number().int(),
+						succeeded: z.number().int(),
+						failed: z.number().int(),
+						documents: z.array(
+							z.object({
+								accountId: z.string(),
+								folder: z.string(),
+								uid: z.number().int(),
+								ok: z.boolean(),
+								subject: z.string().optional(),
+								filename: z.string().optional(),
+								contentType: z.literal("application/pdf").optional(),
+								size: z.number().int().optional(),
+								contentBase64: z.string().optional(),
+								transfer: transferSchema.optional(),
+								trackersRemoved: z.number().int().optional(),
+								remoteImagesLoaded: z.boolean().optional(),
+								error: z.string().optional(),
+							}),
+						),
+					},
+					annotations: titled("Export Email as PDF", remoteCreate),
+				},
+				(toolName) =>
+					async ({
+						accountId,
+						folder,
+						uid,
+						messages,
+						loadRemoteImages,
+						includeHeaders,
+						format,
+						landscape,
+						delivery = "base64",
+					}: any) =>
+						observeTool(toolName, async () => {
+							authorizePdfExport(env, delivery, loadRemoteImages);
+							if (uid !== undefined && messages !== undefined)
+								throw new Error("Provide either uid or messages, not both");
+							if (uid === undefined && messages === undefined)
+								throw new Error("Provide either uid or messages");
+							const targets =
+								messages !== undefined
+									? messages.map((item: any) => ({
+											accountId: item.accountId ?? accountId,
+											folder: item.folder ?? folder,
+											uid: item.uid,
+										}))
+									: (Array.isArray(uid) ? uid : [uid]).map((itemUid: number) => ({
+											accountId,
+											folder,
+											uid: itemUid,
+										}));
+							if (delivery === "transfer") requireSigningConfig(env);
+							const result = await mail.exportMessagePdf(targets, {
+								loadRemoteImages,
+								includeHeaders,
+								format,
+								landscape,
+							});
+							return text(
+								delivery === "base64" ? result : await deliverPdfs(env, result),
+							);
+						}),
+			);
 
 		registerTools(
 			["email_get_message"],
@@ -1449,8 +1629,11 @@ export default {
 		if (rejection) return rejection;
 
 		const pathname = new URL(request.url).pathname;
-		return pathname === "/mcp" || pathname.startsWith("/mcp/")
-			? mcpHandler.fetch(request, env, ctx)
-			: app.fetch(request, env, ctx);
+		if (pathname === "/mcp" || pathname.startsWith("/mcp/")) {
+			const readOnlyRejection = await rejectReadOnlyMcpRequest(request, env);
+			if (readOnlyRejection) return readOnlyRejection;
+			return mcpHandler.fetch(request, env, ctx);
+		}
+		return app.fetch(request, env, ctx);
 	},
 } satisfies ExportedHandler<MailEnv>;

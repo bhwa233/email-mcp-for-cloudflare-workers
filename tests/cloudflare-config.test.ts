@@ -17,6 +17,8 @@ test("Cloudflare build config preserves dashboard variables and existing secrets
 	assert.equal("vars" in config, false);
 	assert.deepEqual(config.secrets.required, ["CREDENTIAL_ENCRYPTION_KEY"]);
 	assert.deepEqual(config.kv_namespaces, [{ binding: "EMAIL_KV", id: namespaceId }]);
+	assert.equal("r2_buckets" in config, false);
+	assert.equal("browser" in config, false);
 	assert.deepEqual(config.durable_objects.bindings, [
 		{ name: "MCP_OBJECT", class_name: "MyMCP" },
 	]);
@@ -45,4 +47,36 @@ test("generated Cloudflare config is written as private JSON", async (context) =
 	assert.equal(config.kv_namespaces[0].id, namespaceId);
 	assert.equal("vars" in config, false);
 	assert.equal(mode, 0o600);
+});
+
+test("optional export bindings require explicit opt-in", () => {
+	const env = {
+		EMAIL_KV_NAMESPACE_ID: namespaceId,
+		DOT_MCP_AUD: "test",
+		DOT_MCP_CLIENT_ID: "test.access",
+	};
+	const both = buildCloudflareConfig({
+		...env,
+		EMAIL_ENABLE_R2_TRANSFERS: "true",
+		EMAIL_ENABLE_PDF_EXPORT: "true",
+	});
+	assert.deepEqual(both.vars, { DOT_MCP_AUD: "test", DOT_MCP_CLIENT_ID: "test.access" });
+	assert.deepEqual(both.r2_buckets, [
+		{ binding: "EMAIL_EXPORTS", bucket_name: "email-mcp-exports" },
+	]);
+	assert.deepEqual(both.browser, { binding: "BROWSER" });
+	assert.deepEqual(both.secrets.required, [
+		"CREDENTIAL_ENCRYPTION_KEY",
+		"R2_ACCOUNT_ID",
+		"R2_ACCESS_KEY_ID",
+		"R2_SECRET_ACCESS_KEY",
+	]);
+	const pdf = buildCloudflareConfig({
+		...env,
+		EMAIL_ENABLE_R2_TRANSFERS: "TRUE",
+		EMAIL_ENABLE_PDF_EXPORT: "true",
+	});
+	assert.equal("r2_buckets" in pdf, false);
+	assert.deepEqual(pdf.secrets.required, ["CREDENTIAL_ENCRYPTION_KEY"]);
+	assert.deepEqual(pdf.browser, { binding: "BROWSER" });
 });
