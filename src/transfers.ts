@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 import { AwsClient } from "aws4fetch";
 import { z } from "zod";
 import type { MailService } from "./mail/mail-service.ts";
+import { assertInlineAttachmentSize } from "./mail/safety.ts";
 import type { MailEnv } from "./mail/types.ts";
 
 type Env = Pick<
@@ -81,7 +82,10 @@ async function upload(env: Env, kind: "pdf" | "attachments", bytes: Buffer, file
 
 export async function deliverAttachment(env: Env, file: Attachment, mode: "transfer" | "base64") {
 	const { bytes, ...metadata } = file;
-	if (mode === "base64") return { ...metadata, contentBase64: bytes.toString("base64") };
+	if (mode === "base64") {
+		assertInlineAttachmentSize(bytes.byteLength);
+		return { ...metadata, contentBase64: bytes.toString("base64") };
+	}
 	try {
 		return {
 			...metadata,
