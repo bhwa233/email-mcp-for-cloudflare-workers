@@ -5,7 +5,15 @@ import type { AccountStore } from "./account-store";
 import type { MailAccount } from "./types";
 import { NativeImapSession } from "./native-imap";
 import { buildDraftMessage, NativeSmtpSession, type DraftInput } from "./native-smtp";
+import {
+	renderEmailPdf,
+	renderEmailPdfBatch,
+	type BatchEmailPdfInput,
+	type BrowserPdfRenderer,
+	type RenderEmailPdfOptions,
+} from "./pdf";
 import { configuredSender, isAccountAddress } from "./sender";
+import { assertDraft, usesMicrosoftOAuthRefresh } from "./safety.ts";
 
 interface CreateDraftInput extends Omit<DraftInput, "to" | "subject"> {
 	accountId?: string;
@@ -57,6 +65,7 @@ export class MailService {
 	constructor(
 		private store: AccountStore,
 		private outlookOAuth?: { clientId?: string; clientSecret?: string },
+		private browser?: BrowserPdfRenderer,
 	) {}
 
 	async testConnection(accountId?: string) {
@@ -312,9 +321,204 @@ export class MailService {
 				contentType: attachment.contentType,
 				size: attachment.size,
 				contentId: attachment.cid,
-				contentBase64: attachment.content.toString("base64"),
+				bytes: attachment.content,
 			};
 		});
+	}
+
+	async exportMessagePdf(
+		targets: Array<{ accountId?: string; folder: string; uid: number }>,
+		options?: RenderEmailPdfOptions,
+	) {
+		if (targets.length === 0) throw new Error("Provide at least one message to export");
+		if (options?.loadRemoteImages === true)
+			throw new Error("External email resources are disabled.");
+		options = { ...options, loadRemoteImages: false };
+		if (targets.length === 1) {
+			const target = targets[0];
+			const { account, parsed } = await this.withImap(
+				target.accountId,
+				async (session, account) => {
+					const message = await session.getMessage(target.folder, target.uid);
+					const parsed = await simpleParser(Buffer.from(message.source));
+					return { account, parsed };
+				},
+			);
+			const pdf = await renderEmailPdf(this.browser, parsed, target.uid, options);
+			return {
+				status: "ok" as const,
+				count: 1,
+				succeeded: 1,
+				failed: 0,
+				documents: [
+					{
+						accountId: account.id,
+						folder: target.folder,
+						uid: target.uid,
+						ok: true as const,
+						subject: parsed.subject,
+						...pdf,
+					},
+				],
+			};
+		}
+
+		type ExportDocumentResult =
+			| {
+					accountId: string;
+					folder: string;
+					uid: number;
+					ok: true;
+					subject?: string;
+					filename: string;
+					contentType: "application/pdf";
+					size: number;
+					contentBase64: string;
+					trackersRemoved: number;
+					remoteImagesLoaded: boolean;
+			  }
+			| {
+					accountId: string;
+					folder: string;
+					uid: number;
+					ok: false;
+					subject?: string;
+					error: string;
+			  };
+
+		const indexed = targets.map((target, index) => ({
+			id: String(index),
+			index,
+			target,
+		}));
+		const results: Array<ExportDocumentResult | undefined> = new Array(targets.length);
+		const parsedEntries = new Map<
+			string,
+			{ accountId: string; folder: string; uid: number; parsed: ParsedMail }
+		>();
+
+		// Group targets by resolved account so each account uses one IMAP connection.
+		const accountGroups = new Map<string, { account: MailAccount; items: typeof indexed }>();
+		const accountResolutionCache = new Map<string, MailAccount>();
+
+		for (const entry of indexed) {
+			const cacheKey = entry.target.accountId ?? "__default__";
+			try {
+				let account = accountResolutionCache.get(cacheKey);
+				if (!account) {
+					account = await this.authorizedAccount(entry.target.accountId);
+					accountResolutionCache.set(cacheKey, account);
+				}
+				const group = accountGroups.get(account.id);
+				if (group) group.items.push(entry);
+				else accountGroups.set(account.id, { account, items: [entry] });
+			} catch (error) {
+				results[entry.index] = {
+					accountId: entry.target.accountId ?? "",
+					folder: entry.target.folder,
+					uid: entry.target.uid,
+					ok: false,
+					error: errorMessage(error),
+				};
+			}
+		}
+
+		await mapConcurrent([...accountGroups.values()], 3, async ({ account, items }) => {
+			try {
+				await this.withImapAccount(account, async (session) => {
+					for (const entry of items) {
+						try {
+							const message = await session.getMessage(
+								entry.target.folder,
+								entry.target.uid,
+							);
+							const parsed = await simpleParser(Buffer.from(message.source));
+							parsedEntries.set(entry.id, {
+								accountId: account.id,
+								folder: entry.target.folder,
+								uid: entry.target.uid,
+								parsed,
+							});
+						} catch (error) {
+							results[entry.index] = {
+								accountId: account.id,
+								folder: entry.target.folder,
+								uid: entry.target.uid,
+								ok: false,
+								error: errorMessage(error),
+							};
+						}
+					}
+				});
+			} catch (error) {
+				const message = errorMessage(error);
+				for (const entry of items) {
+					if (!results[entry.index] && !parsedEntries.has(entry.id)) {
+						results[entry.index] = {
+							accountId: account.id,
+							folder: entry.target.folder,
+							uid: entry.target.uid,
+							ok: false,
+							error: message,
+						};
+					}
+				}
+			}
+		});
+
+		const renderInputs: BatchEmailPdfInput[] = indexed
+			.map((entry) => {
+				const parsedEntry = parsedEntries.get(entry.id);
+				if (!parsedEntry) return undefined;
+				return {
+					id: entry.id,
+					parsed: parsedEntry.parsed,
+					uid: parsedEntry.uid,
+				};
+			})
+			.filter((value): value is BatchEmailPdfInput => Boolean(value));
+
+		if (renderInputs.length > 0) {
+			const rendered = await renderEmailPdfBatch(this.browser, renderInputs, options);
+			for (const entry of rendered) {
+				const index = Number(entry.id);
+				const meta = parsedEntries.get(entry.id)!;
+				if (entry.ok) {
+					results[index] = {
+						accountId: meta.accountId,
+						folder: meta.folder,
+						uid: meta.uid,
+						ok: true,
+						subject: meta.parsed.subject,
+						filename: entry.filename,
+						contentType: entry.contentType,
+						size: entry.size,
+						contentBase64: entry.contentBase64,
+						trackersRemoved: entry.trackersRemoved,
+						remoteImagesLoaded: entry.remoteImagesLoaded,
+					};
+				} else {
+					results[index] = {
+						accountId: meta.accountId,
+						folder: meta.folder,
+						uid: meta.uid,
+						ok: false,
+						subject: meta.parsed.subject,
+						error: entry.error,
+					};
+				}
+			}
+		}
+
+		const documents = results.filter((doc): doc is ExportDocumentResult => Boolean(doc));
+		const succeeded = documents.filter((doc) => doc.ok).length;
+		return {
+			status: "ok" as const,
+			count: documents.length,
+			succeeded,
+			failed: documents.length - succeeded,
+			documents,
+		};
 	}
 
 	async mark(
@@ -471,8 +675,7 @@ export class MailService {
 		const account = await this.authorizedAccount(input.accountId);
 		return this.withImap(input.accountId, async (session) => {
 			const existing = await session.getMessage(input.folder, input.uid);
-			if (!existing.flags.some((flag) => flag.toLowerCase() === "\\draft"))
-				throw new Error(`Message UID ${input.uid} is not marked as an IMAP draft`);
+			assertDraft(existing.flags);
 			const parsed = await simpleParser(Buffer.from(existing.source));
 			const existingFrom = parsed.from?.value;
 			if (
@@ -518,6 +721,7 @@ export class MailService {
 				`SMTP is not configured for account ${account.name}; sending email is unavailable`,
 			);
 		const draft = await this.withImap(accountId, (session) => session.getMessage(folder, uid));
+		assertDraft(draft.flags);
 		const result = await new NativeSmtpSession(account).sendRaw(draft.source);
 		let sentSaved = true;
 		let sentLocation: { folder: string; uid: number } | undefined;
@@ -540,7 +744,7 @@ export class MailService {
 		}
 		let draftDeleted = true;
 		try {
-			await this.withImap(accountId, (session) => session.delete(folder, uid));
+			await this.withImap(accountId, (session) => session.deleteSentDraft(folder, uid));
 		} catch (error) {
 			draftDeleted = false;
 			console.error({
@@ -607,7 +811,12 @@ export class MailService {
 
 	private async authorizedAccount(accountId?: string): Promise<MailAccount> {
 		const account = await this.store.get(accountId);
-		if (account.auth.type !== "oauth2" || !account.auth.refreshToken || !account.auth.clientId)
+		if (
+			account.auth.type !== "oauth2" ||
+			!usesMicrosoftOAuthRefresh(account) ||
+			!account.auth.refreshToken ||
+			!account.auth.clientId
+		)
 			return account;
 		if (account.auth.expiresAt && account.auth.expiresAt > Date.now() + 60_000) return account;
 		const endpoint = `https://login.microsoftonline.com/${account.auth.tenant ?? "consumers"}/oauth2/v2.0/token`;

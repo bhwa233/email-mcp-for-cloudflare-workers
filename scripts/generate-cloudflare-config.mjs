@@ -4,6 +4,8 @@ export const generatedConfigPath = "wrangler.generated.json";
 
 export function buildCloudflareConfig(environment = process.env) {
 	const kvNamespaceId = environment.EMAIL_KV_NAMESPACE_ID?.trim();
+	const enableTransfers = environment.EMAIL_ENABLE_R2_TRANSFERS === "true";
+	const enablePdf = environment.EMAIL_ENABLE_PDF_EXPORT === "true";
 	if (!kvNamespaceId)
 		throw new Error("EMAIL_KV_NAMESPACE_ID must be configured as a Cloudflare build secret");
 	if (!/^[a-f0-9]{32}$/i.test(kvNamespaceId))
@@ -25,7 +27,12 @@ export function buildCloudflareConfig(environment = process.env) {
 				}
 			: {}),
 		secrets: {
-			required: ["CREDENTIAL_ENCRYPTION_KEY"],
+			required: [
+				"CREDENTIAL_ENCRYPTION_KEY",
+				...(enableTransfers
+					? ["R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"]
+					: []),
+			],
 		},
 		migrations: [
 			{
@@ -47,6 +54,10 @@ export function buildCloudflareConfig(environment = process.env) {
 				id: kvNamespaceId,
 			},
 		],
+		...(enableTransfers
+			? { r2_buckets: [{ binding: "EMAIL_EXPORTS", bucket_name: "email-mcp-exports" }] }
+			: {}),
+		...(enablePdf ? { browser: { binding: "BROWSER" } } : {}),
 		observability: {
 			enabled: true,
 		},

@@ -493,3 +493,143 @@ test("QQ setup suggests only the signed-in address and skips existing mailboxes"
 	);
 	assert.ok(!(await duplicate.text()).includes('document.getElementById("password").focus()'));
 });
+
+const exportMail = [
+	"From: sender@example.invalid",
+	"To: receiver@example.invalid",
+	"Subject: Synthetic export fixture",
+	"MIME-Version: 1.0",
+	'Content-Type: multipart/mixed; boundary="test-export"',
+	"",
+	"--test-export",
+	'Content-Type: text/html; charset="utf-8"',
+	"",
+	'<p>Fixture</p><img src="https://example.invalid/remote">',
+	"--test-export",
+	'Content-Type: text/plain; name="fixture.txt"',
+	'Content-Disposition: attachment; filename="fixture.txt"',
+	"Content-Transfer-Encoding: base64",
+	"",
+	"AQID",
+	"--test-export--",
+	"",
+].join("\r\n");
+
+test("MCP client read-only export attempt cannot read or transfer mail", async (t) => {
+	const { env } = await fixture();
+	let writes = 0,
+		renders = 0;
+	const client = await connectMcp(t, {
+		...env,
+		MCP_ALLOW_WRITES: "false",
+		EMAIL_EXPORTS: {
+			async put() {
+				writes++;
+			},
+		},
+		R2_ACCOUNT_ID: "a".repeat(32),
+		R2_ACCESS_KEY_ID: "test",
+		R2_SECRET_ACCESS_KEY: "test-secret",
+		BROWSER: {
+			async quickAction() {
+				renders++;
+				return new Response("%PDF-");
+			},
+		},
+	});
+	mockImap(t, exportMail);
+	const calls = () => (NativeImapSession.prototype.getMessage as any).mock.callCount();
+	const tools = (await client.listTools()).tools;
+	assert.equal(
+		tools.find((x) => x.name === "email_get_message_attachment")?.annotations?.readOnlyHint,
+		true,
+	);
+	assert.ok(!tools.some((x) => x.name === "email_export_message_pdf"));
+	const attachment = await client.callTool({
+		name: "email_get_message_attachment",
+		arguments: { uid: 1, attachmentIndex: 0 },
+	});
+	assert.equal(attachment.isError, undefined);
+	assert.equal(attachment.structuredContent?.contentBase64, "AQID");
+	assert.equal("transfer" in attachment.structuredContent!, false);
+	assert.equal(calls(), 1);
+	assert.equal(
+		(
+			await client.callTool({
+				name: "email_get_message_attachment",
+				arguments: { uid: 1, attachmentIndex: 0, delivery: "transfer" },
+			})
+		).isError,
+		true,
+	);
+	assert.equal(
+		(await client.callTool({ name: "email_export_message_pdf", arguments: { uid: 1 } }))
+			.isError,
+		true,
+	);
+	assert.equal(calls(), 1);
+	assert.equal(writes, 0);
+	assert.equal(renders, 0);
+});
+test("MCP owner export requires explicit transfer and uses offline mocked PDF", async (t) => {
+	const { env } = await fixture();
+	let writes = 0,
+		renders = 0;
+	const client = await connectMcp(t, {
+		...env,
+		MCP_ALLOW_WRITES: "true",
+		EMAIL_EXPORTS: {
+			async put(_key: string, bytes: Buffer) {
+				writes++;
+				assert.deepEqual(bytes, Buffer.from([1, 2, 3]));
+			},
+		},
+		R2_ACCOUNT_ID: "a".repeat(32),
+		R2_ACCESS_KEY_ID: "test",
+		R2_SECRET_ACCESS_KEY: "test-secret",
+		BROWSER: {
+			async quickAction(action: string, options: any) {
+				assert.equal(action, "pdf");
+				assert.equal(options.setJavaScriptEnabled, false);
+				assert.match(options.html, /Content-Security-Policy/);
+				assert.doesNotMatch(options.html, /example\.invalid\/remote/);
+				assert.deepEqual(options.rejectRequestPattern, ["^https?://"]);
+				renders++;
+				return new Response("%PDF-");
+			},
+		},
+	});
+	mockImap(t, exportMail);
+	assert.equal(
+		(await client.listTools()).tools.find((x) => x.name === "email_export_message_pdf")
+			?.annotations?.readOnlyHint,
+		false,
+	);
+	assert.equal(
+		(
+			await client.callTool({
+				name: "email_export_message_pdf",
+				arguments: { uid: 1, loadRemoteImages: true },
+			})
+		).isError,
+		true,
+	);
+	assert.equal(renders, 0);
+	const pdf = await client.callTool({ name: "email_export_message_pdf", arguments: { uid: 1 } });
+	assert.equal(pdf.isError, undefined);
+	const doc = (pdf.structuredContent?.documents as any[])[0];
+	assert.equal(doc.contentBase64, Buffer.from("%PDF-").toString("base64"));
+	assert.equal(doc.remoteImagesLoaded, false);
+	assert.equal(writes, 0);
+	assert.equal(renders, 1);
+	const attachment = await client.callTool({
+		name: "email_get_message_attachment",
+		arguments: { uid: 1, attachmentIndex: 0, delivery: "transfer" },
+	});
+	assert.equal(attachment.isError, undefined);
+	assert.match(
+		(attachment.structuredContent?.transfer as any).url,
+		/^https:\/\/a{32}\.r2\.cloudflarestorage\.com\/email-mcp-exports\/attachments\//,
+	);
+	assert.equal(writes, 1);
+});
