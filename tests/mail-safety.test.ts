@@ -666,3 +666,18 @@ test("a stalled SMTP payload write times out without QUIT or automatic retry", a
 	assert.equal(quit.mock.callCount(), 0);
 	assert.ok(stream.isClosed());
 });
+
+test("read-only search accepts UID after the header literal and ignores unrelated FETCH updates", async () => {
+	const header = "Subject: =?UTF-8?B?5rWL6K+V?=\r\n\r\n";
+	const { session } = imapTranscript(
+		"A0001 OK examined\r\n* SEARCH 9\r\nA0002 OK found\r\n",
+		`* 1 FETCH (UID 8 BODY[HEADER] {${header.length}}\r\n${header})\r\n`,
+		`* 2 FETCH (BODY[HEADER] {${header.length}}\r\n${header} UID 9 FLAGS (\\Seen))\r\n`,
+		"A0003 OK done\r\n",
+	);
+	const { messages } = await session.search({ folder: "INBOX", limit: 10 });
+	assert.equal(messages.length, 1);
+	assert.equal(messages[0].uid, 9);
+	assert.equal(messages[0].subject, "测试");
+	assert.deepEqual(messages[0].flags, ["\\Seen"]);
+});

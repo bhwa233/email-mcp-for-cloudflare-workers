@@ -207,8 +207,7 @@ export class NativeImapSession {
 		// from the response carrying this UID's body, including its literal tail.
 		for (const [index, response] of responses.entries()) {
 			if (!response.literal || !/^\* \d+ FETCH \(/i.test(response.line)) continue;
-			const tail = responses[index + 1]?.line ?? "";
-			const fields = response.line + (/^[ )]/.test(tail) ? tail : "");
+			const fields = fetchFields(responses, index);
 			if (Number(fields.match(/\bUID (\d+)\b/i)?.[1]) === uid)
 				return { source: response.literal, flags: parseFlags(fields) };
 		}
@@ -419,10 +418,12 @@ export class NativeImapSession {
 		const responses = await this.command(
 			`UID FETCH ${uids.join(",")} (UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (SUBJECT FROM TO CC DATE MESSAGE-ID IN-REPLY-TO REFERENCES)])`,
 		);
-		return responses.flatMap((fetch) => {
-			if (!fetch.literal) return [];
-			const uid = Number(fetch.line.match(/\bUID (\d+)/i)?.[1]);
-			if (!Number.isFinite(uid)) return [];
+		const requested = new Set(uids);
+		return responses.flatMap((fetch, index) => {
+			if (!fetch.literal || !/^\* \d+ FETCH \(/i.test(fetch.line)) return [];
+			const fields = fetchFields(responses, index);
+			const uid = Number(fields.match(/\bUID (\d+)/i)?.[1]);
+			if (!requested.delete(uid)) return [];
 			const headers = parseHeaders(decode(fetch.literal));
 			const references = parseMessageIds(headers.references);
 			const messageId = headers["message-id"];
@@ -440,8 +441,8 @@ export class NativeImapSession {
 					from: decodeHeaderWords(headers.from ?? ""),
 					to: decodeHeaderWords(headers.to ?? ""),
 					cc: decodeHeaderWords(headers.cc ?? ""),
-					date: parseInternalDate(fetch.line) ?? headers.date,
-					flags: parseFlags(fetch.line),
+					date: parseInternalDate(fields) ?? headers.date,
+					flags: parseFlags(fields),
 				},
 			];
 		});
@@ -739,4 +740,9 @@ async function withTimeout<T>(
 	} finally {
 		if (timeout) clearTimeout(timeout);
 	}
+}
+
+function fetchFields(responses: ImapResponse[], index: number): string {
+	const tail = responses[index + 1]?.line ?? "";
+	return responses[index].line + (/^[ )]/.test(tail) ? tail : "");
 }
